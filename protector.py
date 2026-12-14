@@ -7,17 +7,23 @@ Takes an uploaded project .zip and produces a new, protected .zip that:
   - instead ships a single encrypted blob + a tiny loader that decrypts
     the project into a throwaway temp folder at run time and executes it.
 
+Deliberately uses only the Python standard library (hashlib/hmac) for the
+encryption, with no third-party crypto package (no `cryptography`, no
+`pycryptodome`). That keeps the generated `loader.py` runnable anywhere,
+including restricted Python runtimes (e.g. Chaquopy-based Android apps)
+that can't load native libs like libffi.
+
 Dev by Anas.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import io
 import os
 import zipfile
 from dataclasses import dataclass
-
-from cryptography.fernet import Fernet
 
 # Common entrypoint filenames we try to auto-detect, in priority order.
 AUTO_ENTRYPOINTS = [
@@ -57,6 +63,26 @@ def detect_entrypoint(src_zip: zipfile.ZipFile) -> str | None:
     return None
 
 
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    """HMAC-SHA256 counter-mode keystream - pure stdlib, no cipher library needed."""
+    out = bytearray()
+    i = 0
+    while len(out) < length:
+        out += hmac.new(key, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()
+        i += 1
+    return bytes(out[:length])
+
+
+def _encrypt(payload: bytes) -> tuple[bytes, bytes, bytes, bytes]:
+    """Returns (key, nonce, ciphertext, mac). Encrypt-then-MAC with HMAC-SHA256."""
+    key = os.urandom(32)
+    nonce = os.urandom(16)
+    ks = _keystream(key, nonce, len(payload))
+    ciphertext = bytes(a ^ b for a, b in zip(payload, ks))
+    mac = hmac.new(key, nonce + ciphertext, hashlib.sha256).digest()
+    return key, nonce, ciphertext, mac
+
+
 def protect_zip(file_bytes: bytes, entrypoint: str | None = None) -> ProtectResult:
     """
     file_bytes: raw bytes of the uploaded (unprotected) project zip.
@@ -81,16 +107,14 @@ def protect_zip(file_bytes: bytes, entrypoint: str | None = None) -> ProtectResu
         payload = _zip_to_bytes(src)
         file_count = len(names)
 
-    key = Fernet.generate_key()
-    token = Fernet(key).encrypt(payload)
+    key, nonce, ciphertext, mac = _encrypt(payload)
 
-    key_b64 = base64.b85encode(key).decode()
-    payload_b64 = base64.b85encode(token).decode()
+    key_b64 = base64.b64encode(key).decode()
+    nonce_b64 = base64.b64encode(nonce).decode()
+    ciphertext_b64 = base64.b64encode(ciphertext).decode()
+    mac_b64 = base64.b64encode(mac).decode()
 
-    is_shell_entry = entrypoint.endswith(".sh")
-    is_python_entry = entrypoint.endswith(".py")
-
-    loader_py = _render_loader(key_b64, payload_b64, entrypoint)
+    loader_py = _render_loader(key_b64, nonce_b64, ciphertext_b64, mac_b64, entrypoint)
     run_sh = _render_run_sh()
 
     out_buf = io.BytesIO()
@@ -100,8 +124,8 @@ def protect_zip(file_bytes: bytes, entrypoint: str | None = None) -> ProtectResu
         out.writestr(
             "README.txt",
             "This package is protected by GAT Zip Protector.\n"
-            "To run it: bash run.sh\n"
-            "(Requires python3; 'cryptography' is auto-installed if missing.)\n"
+            "To run it: bash run.sh (or run loader.py with python3).\n"
+            "No extra packages needed - pure Python standard library only.\n"
             "Dev by Anas.\n",
         )
 
@@ -114,21 +138,22 @@ def _render_run_sh() -> str:
         "set -e\n"
         "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
         "cd \"$DIR\"\n"
-        "if ! python3 -c 'import cryptography' 2>/dev/null; then\n"
-        "  pip install --quiet --disable-pip-version-check cryptography "
-        "|| pip install --quiet --break-system-packages cryptography\n"
-        "fi\n"
         "exec python3 loader.py \"$@\"\n"
     )
 
 
-def _render_loader(key_b64: str, payload_b64: str, entrypoint: str) -> str:
+def _render_loader(key_b64: str, nonce_b64: str, ciphertext_b64: str, mac_b64: str, entrypoint: str) -> str:
     return f'''"""
 Auto-generated loader. Do not edit.
 Protected with GAT Zip Protector - dev by Anas.
+Uses only the Python standard library (hashlib/hmac) - no third-party
+crypto package needed, so this also runs inside restricted Python
+runtimes (e.g. Chaquopy-based apps) that can't load native libffi.
 """
 import atexit
 import base64
+import hashlib
+import hmac
 import io
 import os
 import shutil
@@ -137,15 +162,32 @@ import sys
 import tempfile
 import zipfile
 
-from cryptography.fernet import Fernet
-
-_KEY = base64.b85decode({key_b64!r})
-_PAYLOAD = base64.b85decode({payload_b64!r})
+_KEY = base64.b64decode({key_b64!r})
+_NONCE = base64.b64decode({nonce_b64!r})
+_CIPHERTEXT = base64.b64decode({ciphertext_b64!r})
+_MAC = base64.b64decode({mac_b64!r})
 _ENTRYPOINT = {entrypoint!r}
 
 
-def _main() -> int:
-    data = Fernet(_KEY).decrypt(_PAYLOAD)
+def _keystream(key, nonce, length):
+    out = bytearray()
+    i = 0
+    while len(out) < length:
+        out += hmac.new(key, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()
+        i += 1
+    return bytes(out[:length])
+
+
+def _decrypt(key, nonce, ciphertext, mac):
+    expected = hmac.new(key, nonce + ciphertext, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, mac):
+        raise ValueError("Integrity check failed - file is corrupted or was tampered with.")
+    ks = _keystream(key, nonce, len(ciphertext))
+    return bytes(a ^ b for a, b in zip(ciphertext, ks))
+
+
+def _main():
+    data = _decrypt(_KEY, _NONCE, _CIPHERTEXT, _MAC)
     workdir = tempfile.mkdtemp(prefix="gatzip_")
     atexit.register(lambda: shutil.rmtree(workdir, ignore_errors=True))
 

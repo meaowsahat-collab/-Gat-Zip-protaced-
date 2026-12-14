@@ -18,6 +18,44 @@ function b64encode(bytes) {
   return btoa(bin);
 }
 
+async function hmacImportKey(keyBytes) {
+  return crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+  ]);
+}
+
+/**
+ * Keyed pseudorandom XOR stream cipher (HMAC-SHA256 counter mode), plus a
+ * separate HMAC tag for integrity (encrypt-then-MAC). Deliberately avoids
+ * AES/cryptography packages entirely: this only needs HMAC-SHA256, which is
+ * available via Web Crypto here and via Python's stdlib `hmac`/`hashlib` on
+ * the decrypting side - no native libs, so it also works inside restricted
+ * Python runtimes (e.g. Chaquopy-based apps) that can't load libffi.
+ */
+async function hmacStreamXor(keyBytes, nonceBytes, data) {
+  const cryptoKey = await hmacImportKey(keyBytes);
+  const blockSize = 32; // SHA-256 output size
+  const numBlocks = Math.ceil(data.length / blockSize);
+  const out = new Uint8Array(data.length);
+  for (let i = 0; i < numBlocks; i++) {
+    const counter = new DataView(new ArrayBuffer(8));
+    counter.setBigUint64(0, BigInt(i), false); // big-endian, matches Python's i.to_bytes(8, "big")
+    const input = new Uint8Array(nonceBytes.length + 8);
+    input.set(nonceBytes, 0);
+    input.set(new Uint8Array(counter.buffer), nonceBytes.length);
+    const block = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, input));
+    const start = i * blockSize;
+    const end = Math.min(start + blockSize, data.length);
+    for (let j = start; j < end; j++) out[j] = data[j] ^ block[j - start];
+  }
+  return out;
+}
+
+async function hmacTag(keyBytes, data) {
+  const cryptoKey = await hmacImportKey(keyBytes);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, data));
+}
+
 async function detectEntrypoint(zip) {
   const names = Object.keys(zip.files).filter((n) => !zip.files[n].dir);
   const topLevel = names.filter((n) => !n.includes("/"));
@@ -35,22 +73,23 @@ function renderRunSh() {
     "set -e\n" +
     'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n' +
     'cd "$DIR"\n' +
-    "if ! python3 -c 'import cryptography' 2>/dev/null; then\n" +
-    "  pip install --quiet --disable-pip-version-check cryptography \\\n" +
-    "    || pip install --quiet --break-system-packages cryptography\n" +
-    "fi\n" +
     'exec python3 loader.py "$@"\n'
   );
 }
 
-function renderLoaderPy(keyB64, ivB64, payloadB64, entrypoint) {
+function renderLoaderPy(keyB64, nonceB64, ciphertextB64, macB64, entrypoint) {
   return (
     '"""\n' +
     "Auto-generated loader. Do not edit.\n" +
     "Protected with GAT Zip Protector - dev by Anas.\n" +
+    "Uses only the Python standard library (hashlib/hmac) - no third-party\n" +
+    "crypto package needed, so this also runs inside restricted Python\n" +
+    "runtimes (e.g. Chaquopy-based apps) that can't load native libffi.\n" +
     '"""\n' +
     "import atexit\n" +
     "import base64\n" +
+    "import hashlib\n" +
+    "import hmac\n" +
     "import io\n" +
     "import os\n" +
     "import shutil\n" +
@@ -59,16 +98,32 @@ function renderLoaderPy(keyB64, ivB64, payloadB64, entrypoint) {
     "import tempfile\n" +
     "import zipfile\n" +
     "\n" +
-    "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n" +
-    "\n" +
     `_KEY = base64.b64decode(${JSON.stringify(keyB64)})\n` +
-    `_IV = base64.b64decode(${JSON.stringify(ivB64)})\n` +
-    `_PAYLOAD = base64.b64decode(${JSON.stringify(payloadB64)})\n` +
+    `_NONCE = base64.b64decode(${JSON.stringify(nonceB64)})\n` +
+    `_CIPHERTEXT = base64.b64decode(${JSON.stringify(ciphertextB64)})\n` +
+    `_MAC = base64.b64decode(${JSON.stringify(macB64)})\n` +
     `_ENTRYPOINT = ${JSON.stringify(entrypoint)}\n` +
     "\n" +
     "\n" +
+    "def _keystream(key, nonce, length):\n" +
+    "    out = bytearray()\n" +
+    "    i = 0\n" +
+    "    while len(out) < length:\n" +
+    '        out += hmac.new(key, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()\n' +
+    "        i += 1\n" +
+    "    return bytes(out[:length])\n" +
+    "\n" +
+    "\n" +
+    "def _decrypt(key, nonce, ciphertext, mac):\n" +
+    "    expected = hmac.new(key, nonce + ciphertext, hashlib.sha256).digest()\n" +
+    "    if not hmac.compare_digest(expected, mac):\n" +
+    '        raise ValueError("Integrity check failed - file is corrupted or was tampered with.")\n' +
+    "    ks = _keystream(key, nonce, len(ciphertext))\n" +
+    "    return bytes(a ^ b for a, b in zip(ciphertext, ks))\n" +
+    "\n" +
+    "\n" +
     "def _main():\n" +
-    "    data = AESGCM(_KEY).decrypt(_IV, _PAYLOAD, None)\n" +
+    "    data = _decrypt(_KEY, _NONCE, _CIPHERTEXT, _MAC)\n" +
     '    workdir = tempfile.mkdtemp(prefix="gatzip_")\n' +
     "    atexit.register(lambda: shutil.rmtree(workdir, ignore_errors=True))\n" +
     "\n" +
@@ -113,28 +168,28 @@ async function protectProject(file, manualEntrypoint, onStatus) {
   }
 
   onStatus("Encrypting project…");
-  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, [
-    "encrypt",
-  ]);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, buf)
-  );
-  const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
+  const key = crypto.getRandomValues(new Uint8Array(32));
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const ciphertext = await hmacStreamXor(key, nonce, buf);
+  const macInput = new Uint8Array(nonce.length + ciphertext.length);
+  macInput.set(nonce, 0);
+  macInput.set(ciphertext, nonce.length);
+  const mac = await hmacTag(key, macInput);
 
-  const keyB64 = b64encode(rawKey);
-  const ivB64 = b64encode(iv);
-  const payloadB64 = b64encode(ciphertext);
+  const keyB64 = b64encode(key);
+  const nonceB64 = b64encode(nonce);
+  const ciphertextB64 = b64encode(ciphertext);
+  const macB64 = b64encode(mac);
 
   onStatus("Packaging protected zip…");
   const out = new JSZip();
-  out.file("loader.py", renderLoaderPy(keyB64, ivB64, payloadB64, entrypoint));
+  out.file("loader.py", renderLoaderPy(keyB64, nonceB64, ciphertextB64, macB64, entrypoint));
   out.file("run.sh", renderRunSh());
   out.file(
     "README.txt",
     "This package is protected by GAT Zip Protector.\n" +
-      "To run it: bash run.sh\n" +
-      "(Requires python3; 'cryptography' is auto-installed if missing.)\n" +
+      "To run it: bash run.sh (or run loader.py with python3).\n" +
+      "No extra packages needed - pure Python standard library only.\n" +
       "Dev by Anas.\n"
   );
 
