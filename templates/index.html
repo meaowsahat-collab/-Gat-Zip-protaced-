@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GAT Zip Protector</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔒</text></svg>">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="bg-glow"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon">🔒</span>
+      <span class="brand-name">GAT <span class="accent">Zip</span> Protector</span>
+    </div>
+    <a class="gh-link" href="https://github.com/meaowsahat-collab/-gat-zip-protaced-" target="_blank" rel="noopener">
+      <svg height="18" viewBox="0 0 16 16" width="18" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+      <span>Repo</span>
+    </a>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <h1>Protect your project's source code</h1>
+      <p class="sub">
+        Upload your Termux / Python / shell project as a <code>.zip</code>.
+        We rebuild it into a locked package that <strong>runs exactly the same</strong>,
+        but no longer contains readable source files &mdash; just an encrypted
+        payload and a tiny loader.
+      </p>
+    </section>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="flash-stack">
+          {% for category, message in messages %}
+            <div class="flash flash-{{ category }}">{{ message }}</div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+
+    <section class="card">
+      <form action="{{ url_for('protect') }}" method="post" enctype="multipart/form-data" id="protect-form">
+        <label class="dropzone" id="dropzone" for="project_zip">
+          <input type="file" name="project_zip" id="project_zip" accept=".zip" required>
+          <div class="dz-inner">
+            <div class="dz-icon">📦</div>
+            <div class="dz-text" id="dz-text">
+              <strong>Click to choose</strong> or drag &amp; drop your <code>project.zip</code>
+            </div>
+            <div class="dz-file" id="dz-file"></div>
+          </div>
+        </label>
+
+        <div class="field">
+          <label for="entrypoint">Entry file to run <span class="muted">(auto-detected if left blank)</span></label>
+          <input type="text" name="entrypoint" id="entrypoint" placeholder="e.g. run.sh or main.py">
+          <div class="hint" id="entry-hint"></div>
+        </div>
+
+        <button type="submit" class="btn-protect" id="submit-btn">
+          <span class="btn-icon">🛡️</span> Protect &amp; Download
+        </button>
+      </form>
+
+      <div class="how">
+        <h3>How it works</h3>
+        <ol>
+          <li>Your project's files are re-packed and <strong>AES-encrypted</strong> with a one-time key.</li>
+          <li>The output zip contains only <code>run.sh</code>, <code>loader.py</code>, and the encrypted blob.</li>
+          <li>Running <code>bash run.sh</code> decrypts everything into a temp folder, runs your entry file, then deletes the temp folder.</li>
+          <li>Anyone opening the protected zip in a file manager or Termux sees no source &mdash; it only runs.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>GAT Zip Protector</span>
+    <span class="dot">•</span>
+    <span>Dev by <strong>Anas</strong></span>
+  </footer>
+
+<script>
+const form = document.getElementById('protect-form');
+const input = document.getElementById('project_zip');
+const dzFile = document.getElementById('dz-file');
+const dzText = document.getElementById('dz-text');
+const dropzone = document.getElementById('dropzone');
+const entryHint = document.getElementById('entry-hint');
+const entryInput = document.getElementById('entrypoint');
+const submitBtn = document.getElementById('submit-btn');
+
+function showFile(file) {
+  if (!file) return;
+  dzFile.textContent = file.name + ' (' + (file.size / 1024).toFixed(1) + ' KB)';
+  dzText.style.display = 'none';
+  detectEntry(file);
+}
+
+function detectEntry(file) {
+  entryHint.textContent = 'Scanning for entrypoint…';
+  const fd = new FormData();
+  fd.append('project_zip', file);
+  fetch("{{ url_for('detect_entry') }}", { method: 'POST', body: fd })
+    .then(r => r.json())
+    .then(data => {
+      if (data.entrypoint) {
+        entryInput.placeholder = data.entrypoint;
+        entryHint.textContent = 'Detected: ' + data.entrypoint + ' (leave blank to use this)';
+      } else {
+        entryHint.textContent = 'Could not auto-detect — please type the file to run.';
+      }
+    })
+    .catch(() => { entryHint.textContent = ''; });
+}
+
+input.addEventListener('change', () => showFile(input.files[0]));
+
+['dragover', 'dragenter'].forEach(evt =>
+  dropzone.addEventListener(evt, e => { e.preventDefault(); dropzone.classList.add('drag'); })
+);
+['dragleave', 'drop'].forEach(evt =>
+  dropzone.addEventListener(evt, e => { e.preventDefault(); dropzone.classList.remove('drag'); })
+);
+dropzone.addEventListener('drop', e => {
+  const file = e.dataTransfer.files[0];
+  if (file) {
+    input.files = e.dataTransfer.files;
+    showFile(file);
+  }
+});
+
+form.addEventListener('submit', () => {
+  submitBtn.disabled = true;
+  submitBtn.innerHTML = '<span class="spinner"></span> Protecting…';
+});
+</script>
+</body>
+</html>

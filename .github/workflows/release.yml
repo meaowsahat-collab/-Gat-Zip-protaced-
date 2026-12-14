@@ -1,0 +1,55 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: ver
+        run: |
+          latest=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          if [ -z "$latest" ]; then
+            next="v1.0.0"
+          else
+            base=${latest#v}
+            IFS='.' read -r major minor patch <<< "$base"
+            patch=$((patch + 1))
+            next="v${major}.${minor}.${patch}"
+          fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Package source
+        run: |
+          mkdir -p dist
+          zip -r "dist/gat-zip-protector-${{ steps.ver.outputs.version }}.zip" . \
+            -x ".git/*" -x "dist/*" -x "__pycache__/*" -x "*.pyc"
+
+      - name: Tag release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "${{ steps.ver.outputs.version }}"
+          git push origin "${{ steps.ver.outputs.version }}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: "GAT Zip Protector ${{ steps.ver.outputs.version }}"
+          body: |
+            Automatic release from push to `main`.
+
+            Dev by Anas.
+          files: dist/*.zip
