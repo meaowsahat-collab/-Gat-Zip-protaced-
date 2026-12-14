@@ -1,4 +1,4 @@
-name: Auto Release
+name: Build & Release APK
 
 on:
   push:
@@ -8,13 +8,40 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Grant execute permission to gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
 
       - name: Compute next version
         id: ver
@@ -30,11 +57,11 @@ jobs:
           fi
           echo "version=$next" >> "$GITHUB_OUTPUT"
 
-      - name: Package source
+      - name: Rename APK
         run: |
           mkdir -p dist
-          zip -r "dist/gat-zip-protector-${{ steps.ver.outputs.version }}.zip" . \
-            -x ".git/*" -x "dist/*" -x "__pycache__/*" -x "*.pyc"
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "dist/GAT-Zip-Protector-${{ steps.ver.outputs.version }}.apk"
 
       - name: Tag release
         run: |
@@ -49,7 +76,10 @@ jobs:
           tag_name: ${{ steps.ver.outputs.version }}
           name: "GAT Zip Protector ${{ steps.ver.outputs.version }}"
           body: |
-            Automatic release from push to `main`.
+            Automatic Android build from push to `main`.
+
+            Install: download the `.apk` below, open it on your phone, allow
+            "install from unknown sources" if asked, and install.
 
             Dev by Anas.
-          files: dist/*.zip
+          files: dist/*.apk

@@ -1,41 +1,50 @@
 # GAT Zip Protector 🔒
 
-Upload a Termux / Python / shell project as a `.zip` and get back a **protected
-package** that runs exactly the same, but no longer ships readable source
-code — just an encrypted payload and a tiny loader.
+An Android app (and a small web app) that takes a Termux / Python / shell
+project `.zip` and gives back a **protected package** that runs exactly the
+same — but ships no readable source code, only an encrypted blob and a tiny
+loader.
 
 > Dev by **Anas**
 
-## How it works
+## Android app (main)
 
-1. You upload `project.zip`.
-2. The server re-packs its contents and encrypts them (Fernet / AES) with a
-   one-time key.
-3. It returns a new zip containing only:
-   - `run.sh` — entrypoint you run (`bash run.sh`)
+Everything runs **on-device, fully offline** — no server, no internet needed:
+
+1. Pick your `project.zip` in the app.
+2. It's **AES-256-GCM encrypted** with a one-time key, entirely in the app
+   (Web Crypto API).
+3. You get back a new zip containing only:
+   - `run.sh` — entrypoint (`bash run.sh`)
    - `loader.py` — decrypts the payload into a temp folder at runtime, runs
      your original entry file, then deletes the temp folder
    - the encrypted blob (embedded inside `loader.py`)
-4. Anyone who opens the protected zip in a file manager or Termux sees no
-   source files — it only runs.
+4. Share/save the protected zip from the share sheet.
 
 The original entry file (e.g. `run.sh`, `main.py`, `app.py`) is auto-detected,
-or you can specify it manually in the form.
+or you can type it in manually.
 
-## Running locally
+### Building the APK yourself
+
+```bash
+npm ci
+npx cap sync android
+cd android
+./gradlew assembleDebug
+# APK at android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Releases
+
+Every push to `main` automatically builds the APK and publishes it as a
+GitHub Release via `.github/workflows/release.yml` — no manual steps.
+
+## Web app (optional / legacy)
+
+The original Flask version (`app.py`, same protection logic server-side) is
+still in the repo in case you want a browser-based version too:
 
 ```bash
 pip install -r requirements.txt
 python app.py
-# open http://localhost:5000
 ```
-
-## Deploying
-
-Ships with a `Procfile` (`gunicorn app:app`) — works out of the box on
-Render, Railway, Fly.io, or any Python buildpack host.
-
-## Releases
-
-Every push to `main` automatically tags and publishes a new GitHub Release
-via `.github/workflows/release.yml` — no manual steps needed.

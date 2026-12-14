@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">GAT Zip Protector</string>
+    <string name="title_activity_main">GAT Zip Protector</string>
+    <string name="package_name">com.anas.gatzipprotector</string>
+    <string name="custom_url_scheme">com.anas.gatzipprotector</string>
+</resources>

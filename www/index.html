@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>GAT Zip Protector</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+  <div class="bg-glow"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon">🔒</span>
+      <span class="brand-name">GAT <span class="accent">Zip</span> Protector</span>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <h1>Protect your project's source code</h1>
+      <p class="sub">
+        Pick your Termux / Python / shell project's <code>.zip</code>.
+        Everything runs <strong>on this device, offline</strong> &mdash;
+        the project gets encrypted and repacked into a locked package that
+        runs exactly the same, with no readable source files left inside.
+      </p>
+    </section>
+
+    <div class="flash-stack" id="flash-stack"></div>
+
+    <section class="card">
+      <form id="protect-form" onsubmit="return false;">
+        <label class="dropzone" id="dropzone" for="project_zip">
+          <input type="file" id="project_zip" accept=".zip,application/zip" required>
+          <div class="dz-inner">
+            <div class="dz-icon">📦</div>
+            <div class="dz-text" id="dz-text">
+              <strong>Tap to choose</strong> your <code>project.zip</code>
+            </div>
+            <div class="dz-file" id="dz-file"></div>
+          </div>
+        </label>
+
+        <div class="field">
+          <label for="entrypoint">Entry file to run <span class="muted">(auto-detected if left blank)</span></label>
+          <input type="text" id="entrypoint" placeholder="e.g. run.sh or main.py">
+          <div class="hint" id="entry-hint"></div>
+        </div>
+
+        <button type="button" class="btn-protect" id="submit-btn">
+          <span class="btn-icon">🛡️</span> Protect &amp; Save
+        </button>
+      </form>
+
+      <div class="how">
+        <h3>How it works</h3>
+        <ol>
+          <li>Your project is <strong>AES-256-GCM encrypted</strong> with a one-time key, entirely on your device.</li>
+          <li>The output zip contains only <code>run.sh</code>, <code>loader.py</code>, and the encrypted blob.</li>
+          <li>Running <code>bash run.sh</code> (in Termux) decrypts everything into a temp folder, runs your entry file, then deletes the temp folder.</li>
+          <li>Anyone opening the protected zip in a file manager sees no source &mdash; it only runs.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>GAT Zip Protector</span>
+    <span class="dot">•</span>
+    <span>Dev by <strong>Anas</strong></span>
+  </footer>
+
+<script src="vendor/jszip.min.js"></script>
+<script src="app.js"></script>
+<script>
+const input = document.getElementById('project_zip');
+const dzFile = document.getElementById('dz-file');
+const dzText = document.getElementById('dz-text');
+const dropzone = document.getElementById('dropzone');
+const entryHint = document.getElementById('entry-hint');
+const entryInput = document.getElementById('entrypoint');
+const submitBtn = document.getElementById('submit-btn');
+const flashStack = document.getElementById('flash-stack');
+
+let selectedFile = null;
+
+function flash(message, category) {
+  flashStack.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'flash flash-' + category;
+  div.textContent = message;
+  flashStack.appendChild(div);
+}
+
+function clearFlash() { flashStack.innerHTML = ''; }
+
+async function showFile(file) {
+  if (!file) return;
+  selectedFile = file;
+  dzFile.textContent = file.name + ' (' + (file.size / 1024).toFixed(1) + ' KB)';
+  dzText.style.display = 'none';
+  entryHint.textContent = 'Scanning for entrypoint…';
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const zip = await JSZip.loadAsync(buf);
+    const ep = await detectEntrypoint(zip);
+    if (ep) {
+      entryInput.placeholder = ep;
+      entryHint.textContent = 'Detected: ' + ep + ' (leave blank to use this)';
+    } else {
+      entryHint.textContent = 'Could not auto-detect — please type the file to run.';
+    }
+  } catch (e) {
+    entryHint.textContent = 'That does not look like a valid zip.';
+  }
+}
+
+input.addEventListener('change', () => showFile(input.files[0]));
+
+['dragover', 'dragenter'].forEach((evt) =>
+  dropzone.addEventListener(evt, (e) => { e.preventDefault(); dropzone.classList.add('drag'); })
+);
+['dragleave', 'drop'].forEach((evt) =>
+  dropzone.addEventListener(evt, (e) => { e.preventDefault(); dropzone.classList.remove('drag'); })
+);
+dropzone.addEventListener('drop', (e) => {
+  const file = e.dataTransfer.files[0];
+  if (file) { input.files = e.dataTransfer.files; showFile(file); }
+});
+
+submitBtn.addEventListener('click', async () => {
+  clearFlash();
+  if (!selectedFile) {
+    flash('Please choose a .zip file first.', 'error');
+    return;
+  }
+  submitBtn.disabled = true;
+  const originalHtml = submitBtn.innerHTML;
+  submitBtn.innerHTML = '<span class="spinner"></span> Protecting…';
+
+  try {
+    const manualEntry = entryInput.value.trim() || null;
+    const result = await protectProject(selectedFile, manualEntry, (msg) => {
+      submitBtn.innerHTML = '<span class="spinner"></span> ' + msg;
+    });
+    const base = selectedFile.name.replace(/\.zip$/i, '');
+    const outName = base + '-protected.zip';
+    const saved = await saveAndShare(result.bytes, outName);
+
+    if (saved.mode === 'saved') {
+      flash('Protected! Saved to: ' + saved.uri, 'success');
+    } else if (saved.mode === 'shared') {
+      flash('Protected! Choose where to save "' + outName + '".', 'success');
+    } else {
+      flash('Protected! Downloaded as "' + outName + '".', 'success');
+    }
+  } catch (err) {
+    flash(err.message || String(err), 'error');
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.innerHTML = originalHtml;
+  }
+});
+</script>
+</body>
+</html>
